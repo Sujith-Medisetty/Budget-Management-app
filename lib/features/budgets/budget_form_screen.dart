@@ -134,17 +134,21 @@ class _BudgetFormScreenState extends ConsumerState<BudgetFormScreen> {
         await repo.activate(created);
       }
     }
-    // Mirror alert prefs server-side; 404 means locally-only budget.
+    // Mirror mutable fields (amount + alert prefs) server-side so
+    // the next month's auto-create inherits the user's edited cap.
+    // 404 means locally-only budget (manual creation never mirrored
+    // to the server) — the form treats it as a successful no-op.
     try {
-      await BudgetsApi(auth: ref.read(gmailAuthProvider)).patchAlertPrefs(
+      await BudgetsApi(auth: ref.read(gmailAuthProvider)).patchBudget(
         name: b.name,
         startDate: b.startDate,
+        amount: b.amount,
         alertEvery: b.alertEvery,
         alertThresholds: b.alertThresholds,
       );
     } catch (e) {
       if (kDebugMode) {
-        debugPrint('[budget-form] alert-prefs sync failed: $e');
+        debugPrint('[budget-form] budget sync failed: $e');
       }
     }
     ref.invalidate(budgetsProvider);

@@ -217,32 +217,43 @@ class BudgetsRepo {
     _log.info('activate($sub, $id) committed');
   }
 
-  /// Update the alert prefs for the budget matching `(sub, name,
+  /// Update mutable fields on the budget matching `(sub, name,
   /// start_date)`. Used by the mobile `BudgetFormScreen` after every
   /// local edit so a sign-out/sign-in cycle on a second device can
-  /// recover the user's alert prefs from this row. Returns the
-  /// updated [Budget], or null when no matching row exists — the
-  /// caller treats null as "locally-only budget, nothing to sync"
-  /// and silently moves on (manual local creations never have a
+  /// recover the user's edits from this row. Returns the updated
+  /// [Budget], or null when no matching row exists — the caller
+  /// treats null as "locally-only budget, nothing to sync" and
+  /// silently moves on (manual local creations never have a
   /// server-side counterpart).
   ///
   /// Match on (name, start_date) rather than `id` because the
   /// mobile's local SQLite autoincrement id and the server's UUID
   /// id live in different namespaces — the form screen has neither
   /// to send, and sending both would just create room for drift.
-  Future<Budget?> updateAlertPrefs({
+  ///
+  /// All three fields are optional. `COALESCE(@x, x)` leaves the
+  /// existing column value intact when the param is null, so the
+  /// same query handles "push amount only", "push alert prefs only",
+  /// or "push both in one round-trip". A 0.0 amount is a valid
+  /// edit and IS written through; only a null param is "leave alone".
+  /// Pushing `amount` here is what makes next month's auto-create
+  /// inherit the user's last-edited cap — `latestAuto()` reads
+  /// `amount` straight off this row.
+  Future<Budget?> update({
     required String sub,
     required String name,
     required DateTime startDate,
-    required bool? alertEvery,
-    required String? alertThresholds,
+    double? amount,
+    bool? alertEvery,
+    String? alertThresholds,
   }) async {
     final conn = await accounts.ready();
     final res = await conn.execute(
       Sql.named('''
       UPDATE budgets
-         SET alert_every = @alertEvery,
-             alert_thresholds = @alertThresholds
+         SET amount = COALESCE(@amount, amount),
+             alert_every = COALESCE(@alertEvery, alert_every),
+             alert_thresholds = COALESCE(@alertThresholds, alert_thresholds)
        WHERE sub = @sub
          AND name = @name
          AND start_date = @startDate::date
@@ -253,6 +264,7 @@ class BudgetsRepo {
         'sub': sub,
         'name': name,
         'startDate': startDate,
+        'amount': amount,
         'alertEvery': alertEvery,
         'alertThresholds': alertThresholds,
       },

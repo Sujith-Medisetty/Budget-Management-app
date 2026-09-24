@@ -188,15 +188,25 @@ class BudgetsApi {
     }
   }
 
-  /// `PATCH /budgets/match` — push alert prefs to the server so a
-  /// sign-in on another device (or after a local DB wipe) can recover
-  /// them. Match key is `(name, startDate)` since the mobile autoincrement
-  /// id and the server UUID id live in different namespaces. Returns true
-  /// on 200 or 404 (manual budgets have no server row); throws on transport
-  /// failures so the caller can log and move on.
-  Future<bool> patchAlertPrefs({
+  /// `PATCH /budgets/match` — push mutable fields (amount + alert prefs)
+/// to the server so a sign-in on another device (or after a local DB
+/// wipe) can recover them. Match key is `(name, startDate)` since the
+/// mobile autoincrement id and the server UUID id live in different
+/// namespaces.
+///
+/// `amount` is what makes next month's auto-create inherit the user's
+/// edited cap: the 1st-of-month cron reads `amount` straight off this
+/// row, so a phone-side edit that lands here is what the next month's
+/// auto-copy uses. Pre-edit behaviour (server only knew about alert
+/// prefs) silently dropped amount edits on the floor — this fix is
+/// the explicit "last edited amount carries forward" guarantee.
+///
+/// Returns true on 200 or 404 (manual budgets have no server row);
+/// throws on transport failures so the caller can log and move on.
+  Future<bool> patchBudget({
     required String name,
     required DateTime startDate,
+    required double amount,
     required bool alertEvery,
     required List<int> alertThresholds,
   }) async {
@@ -217,12 +227,14 @@ class BudgetsApi {
             '${startDate.year.toString().padLeft(4, '0')}-'
             '${startDate.month.toString().padLeft(2, '0')}-'
             '${startDate.day.toString().padLeft(2, '0')}',
+        'amount': amount,
         'alertEvery': alertEvery,
         'alertThresholds': alertThresholds.join(','),
       });
       if (kDebugMode) {
         debugPrint('[budgets-api] PATCH /budgets/match name=$name '
-            'alertEvery=$alertEvery thresholds=$alertThresholds');
+            'amount=$amount alertEvery=$alertEvery '
+            'thresholds=$alertThresholds');
       }
       final res = await _http.patch<dynamic>(
         '$kServerUrl/budgets/match',

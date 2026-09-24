@@ -137,23 +137,33 @@ DateTime? _parseMonth(String s) {
   return DateTime.utc(y, mo, 1);
 }
 
-/// `PATCH /budgets/match` — update alert prefs on the row identified
-/// by `(sub, name, startDate)`. Body:
+/// `PATCH /budgets/match` — update mutable fields on the row
+/// identified by `(sub, name, startDate)`. Body:
 ///
 /// ```
 /// {
 ///   "name":           "September Expenses",
 ///   "startDate":      "2026-09-01",
 ///   "alertEvery":     true,
-///   "alertThresholds": "50,80,100,101"
+///   "alertThresholds": "50,80,100,101",
+///   "amount":         500.00  // optional
 /// }
 /// ```
 ///
-/// `alertEvery` and `alertThresholds` are required (the mobile always
-/// sends both). The match is exact on `(name, start_date)` — same
-/// key the hydrator uses — so the mobile doesn't need to track the
-/// server's UUID `id` for a budget it created via the auto-create
-/// path.
+/// `name` + `startDate` identify the row. The remaining three
+/// fields are all optional and independent — the mobile may push
+/// any subset in one round-trip. The match is exact on
+/// `(name, start_date)` — same key the hydrator uses — so the
+/// mobile doesn't need to track the server's UUID `id` for a
+/// budget it created via the auto-create path.
+///
+/// `amount` is what makes next month's auto-create inherit the
+/// user's edited cap: `ensureCurrentMonthBudget` calls
+/// `latestAuto()` which reads `amount` straight off this row,
+/// so a phone-side edit that lands here is the value the 1st-
+/// of-month cron copies forward. Pre-existing manual-only users
+/// (no `source='auto'` row) keep the previous `$0` default until
+/// the user creates or edits any budget.
 ///
 /// Auth: `Authorization: Bearer <apiToken>`. Sub comes from the JWT
 /// claims, never the body.
@@ -198,32 +208,61 @@ Future<Response> Function(Request) budgetsPatchMatchHandler(
 
     final name = body['name'] as String?;
     final startDateRaw = body['startDate'] as String?;
-    final alertEvery = body['alertEvery'];
-    final alertThresholds = body['alertThresholds'];
     if (name == null || name.isEmpty) {
       return Response.badRequest(body: 'name required');
     }
     if (startDateRaw == null || startDateRaw.isEmpty) {
       return Response.badRequest(body: 'startDate required (YYYY-MM-DD)');
     }
-    if (alertEvery is! bool) {
-      return Response.badRequest(body: 'alertEvery must be a bool');
-    }
-    if (alertThresholds is! String) {
-      return Response.badRequest(
-          body: 'alertThresholds must be a string (comma-separated)');
-    }
-
     final startDate = DateTime.tryParse(startDateRaw);
     if (startDate == null) {
       return Response.badRequest(
           body: 'startDate must be YYYY-MM-DD, got "$startDateRaw"');
     }
 
-    final updated = await budgets.updateAlertPrefs(
+    // Each optional field is parsed + range-checked independently.
+    // Pushing null for any of them is fine — the COALESCE in the
+    // repo update keeps the existing column value when the param
+    // is null. At least one mutable field should be present;
+    // otherwise the round-trip is a no-op the caller shouldn't
+    // have made, but we don't 400 on it — just let the UPDATE
+    // touch zero columns and return the unchanged row.
+    double? amount;
+    if (body.containsKey('amount')) {
+      final v = body['amount'];
+      if (v is! num) {
+        return Response.badRequest(body: 'amount must be a number');
+      }
+      amount = v.toDouble();
+      if (amount < 0) {
+        return Response.badRequest(body: 'amount must be >= 0');
+      }
+    }
+
+    bool? alertEvery;
+    if (body.containsKey('alertEvery')) {
+      final v = body['alertEvery'];
+      if (v is! bool) {
+        return Response.badRequest(body: 'alertEvery must be a bool');
+      }
+      alertEvery = v;
+    }
+
+    String? alertThresholds;
+    if (body.containsKey('alertThresholds')) {
+      final v = body['alertThresholds'];
+      if (v is! String) {
+        return Response.badRequest(
+            body: 'alertThresholds must be a string (comma-separated)');
+      }
+      alertThresholds = v;
+    }
+
+    final updated = await budgets.update(
       sub: sub,
       name: name,
       startDate: startDate,
+      amount: amount,
       alertEvery: alertEvery,
       alertThresholds: alertThresholds,
     );
@@ -240,8 +279,8 @@ Future<Response> Function(Request) budgetsPatchMatchHandler(
           body: jsonEncode({'error': 'no matching budget'}),
           headers: {'content-type': 'application/json'});
     }
-    log.info('patch-match: updated sub=$sub, '
-        'name=$name, alertEvery=$alertEvery');
+    log.info('patch-match: updated sub=$sub, name=$name, '
+        'amount=$amount, alertEvery=$alertEvery');
     return Response.ok(
       jsonEncode(updated.toJson()),
       headers: {'content-type': 'application/json'},
