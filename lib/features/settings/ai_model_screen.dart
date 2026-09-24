@@ -74,15 +74,32 @@ class _AiModelFormState extends ConsumerState<_AiModelForm> {
   late CloudProvider _provider;
   late TextEditingController _model;
   late TextEditingController _baseUrl;
-  late TextEditingController _key;
-  bool _obscureKey = true;
+  // Always-obscured API key field.
+  //
+  // The TextField controller's text is one of two values, both
+  // managed by us — never what the user typed:
+  //   ''                = no key set (cleared state)
+  //   _keyPlaceholder   = any content (pre-filled OR typed OR pasted)
+  //
+  // The actual user input lives in [_typedKey]. onChanged extracts
+  // it from the controller diff (Flutter already updated the
+  // controller text by the time onChanged fires), then immediately
+  // resets the visible text back to the placeholder so the field
+  // never reveals what was typed/pasted.
+  //
+  // [_keyEdited] is the gate for the Save path: only meaningful
+  // user interactions flip it on. Pre-filled dots do NOT count —
+  // a Save with [_keyEdited] = false preserves the stored key.
+  // [_lastKeyVisible] tracks the controller text *before* each
+  // change so we can compute deltas without Flutter's "controller
+  // already updated" race.
+  late TextEditingController _keyController;
+  String _typedKey = '';
+  String _lastKeyVisible = '';
+  bool _keyEdited = false;
+  static const _keyPlaceholder = '••••••••••••';
   bool _saving = false;
   _TestState _test = const _TestIdle();
-  // True when the user actually typed new chars in the key field.
-  // Pre-filled dots don't count as an edit — only real input does.
-  // Without this flag, Save would overwrite the existing key whenever
-  // the user tapped Save without first clearing/replacing the dots.
-  bool _keyEdited = false;
 
   @override
   void initState() {
@@ -94,23 +111,26 @@ class _AiModelFormState extends ConsumerState<_AiModelForm> {
           : _provider.defaultModel,
     );
     _baseUrl = TextEditingController(text: widget.initial.baseUrl ?? '');
-    _key = TextEditingController();
+    _keyController = TextEditingController();
+    _lastKeyVisible = '';
   }
 
-  /// Pre-fill the key controller with a fixed bullet placeholder so the
-  /// user sees a key is saved for this provider without revealing it.
-/// The actual key never leaves secure storage — only the placeholder
-/// reaches the form. `_keyEdited` stays false so Save won't overwrite
-/// the real key. Length is fixed (not key-length) to avoid leaking
-/// the stored key's size.
-  static const _keyPlaceholder = '••••••••••••';
-
+  /// Loads an existing key (if any) for the active provider into the
+  /// staged buffer and shows the placeholder dots so the field reads
+  /// "key is set" without revealing anything. Called after the first
+  /// frame AND when the user switches providers — both must recheck
+  /// storage for the now-active provider.
   Future<void> _prefillKeyDots() async {
-    if (_key.text.isNotEmpty) return;
+    if (_keyController.text.isNotEmpty) return;
     final store = await ref.read(aiKeyStoreProvider.future);
     final existing = await store.readKey(_provider);
     if (!mounted || existing == null || existing.isEmpty) return;
-    setState(() => _key.text = _keyPlaceholder);
+    setState(() {
+      _typedKey = existing;
+      _keyController.text = _keyPlaceholder;
+      _lastKeyVisible = _keyPlaceholder;
+      _keyEdited = false;
+    });
   }
 
   @override
@@ -123,7 +143,7 @@ class _AiModelFormState extends ConsumerState<_AiModelForm> {
   void dispose() {
     _model.dispose();
     _baseUrl.dispose();
-    _key.dispose();
+    _keyController.dispose();
     super.dispose();
   }
 
@@ -138,21 +158,85 @@ class _AiModelFormState extends ConsumerState<_AiModelForm> {
   Future<void> _onProviderChanged(CloudProvider p) async {
     setState(() {
       _provider = p;
-      // Clear the key placeholder on provider change — the existing
-      // key (if any) belongs to the OLD provider. The placeholder
-      // will refill for the new provider once hadChangeDependencies
-      // re-runs.
-      _key.clear();
+      // Drop everything key-related — the OLD provider's key (if any)
+      // doesn't belong to the new provider. The placeholder (if any)
+      // refills via _prefillKeyDots after the setState commits.
+      _typedKey = '';
+      _keyController.text = '';
+      _lastKeyVisible = '';
       _keyEdited = false;
       if (p != CloudProvider.custom) _model.text = p.defaultModel;
-      // baseUrl is custom-only; clear it whenever we leave custom
-      // OR enter custom from another provider so a stale URL doesn't
-      // leak into the save path. `_saveAll` only writes baseUrl when
-      // `_isCustom` is true, but clearing here keeps the form honest.
+      // baseUrl is custom-only; clear it on every provider switch so a
+      // stale URL doesn't leak into the save path. `_saveAll` only
+      // writes baseUrl when `_isCustom` is true, but clearing here
+      // keeps the form honest.
       _baseUrl.clear();
     });
     if (!mounted) return;
     await _prefillKeyDots();
+  }
+
+  /// Field input handler. By the time onChanged fires, Flutter has
+  /// already updated [_keyController.text]; we use [_lastKeyVisible]
+  /// as the "before" snapshot to compute the delta. The actual chars
+  /// the user typed/pasted go into [_typedKey]; the visible text is
+  /// reset to the fixed placeholder so the field never reveals it.
+  ///
+  /// The distinguishing heuristic between "append" and "replace" is
+  /// where the placeholder sits in the new visible text. If it stays
+  /// at the start, the user appended (type / paste-at-end → keep
+  /// existing key, append new chars). If the placeholder moved to
+  /// the tail or vanished, the user pasted-over and the new chars
+  /// are the new full content.
+  void _onKeyChanged(String newVisible) {
+    if (newVisible == _lastKeyVisible) return;
+    final oldVisible = _lastKeyVisible;
+    setState(() {
+      if (newVisible.isEmpty) {
+        _typedKey = '';
+      } else if (oldVisible.isEmpty) {
+        // First non-empty edit on an empty buffer. The visible text
+        // reflects exactly what the user put in (no bullets yet).
+        _typedKey = newVisible;
+      } else if (oldVisible == _keyPlaceholder) {
+        // Pre-filled state. Distinguish append vs replace by where
+        // the placeholder landed in the new visible:
+        if (newVisible.startsWith(_keyPlaceholder)) {
+          // User typed / pasted at the end. The trailing chars are
+          // the new content; the existing key stays.
+          _typedKey += newVisible.substring(_keyPlaceholder.length);
+        } else if (newVisible.endsWith(_keyPlaceholder)) {
+          // User pasted at position 0. The leading chars are the
+          // new content. Treat as a replacement.
+          _typedKey = newVisible.substring(
+              0, newVisible.length - _keyPlaceholder.length);
+        } else {
+          // Placeholder not anchored — select-all + type, or paste
+          // that somehow landed without the placeholder surviving.
+          // Treat the visible (sans bullets) as the new full content.
+          _typedKey = newVisible.replaceAll('•', '');
+        }
+      } else {
+        // Sub-diff case: old and new are both non-placeholder. Best
+        // effort — append-if-grew, replace-if-shrank-or-equal. For
+        // an API key field, paste-from-empty and select-all+type
+        // cover the realistic cases.
+        if (newVisible.length > oldVisible.length) {
+          _typedKey += newVisible.substring(oldVisible.length);
+        } else {
+          _typedKey = newVisible.replaceAll('•', '');
+        }
+      }
+      // Force the visible text back to the placeholder (or empty).
+      // This re-fires onChanged with the same value; the first
+      // guard catches the no-op.
+      final next = _typedKey.isEmpty ? '' : _keyPlaceholder;
+      _keyController.text = next;
+      _keyController.selection =
+          TextSelection.collapsed(offset: next.length);
+      _lastKeyVisible = next;
+      _keyEdited = true;
+    });
   }
 
   Future<void> _saveAll() async {
@@ -163,12 +247,15 @@ class _AiModelFormState extends ConsumerState<_AiModelForm> {
       await store.writeProvider(_provider);
       await store.writeModel(_model.text.trim());
       await store.writeBaseUrl(_isCustom ? _baseUrl.text.trim() : null);
-      // Only persist the key if the user actually typed new chars.
-      // If they left the dots alone (or the field is empty), the
-      // stored key survives. Empty + has-existing-key ≠ delete: that
-      // gesture is reserved for the explicit "Clear key" button below.
-      if (_keyEdited && _key.text.trim().isNotEmpty) {
-        await store.writeKey(_provider, _key.text.trim());
+      // Stage-only: only persist the key when the user actually
+      // touched the field. Empty _typedKey means "delete the stored
+      // key" (the explicit Clear path); non-empty means "replace".
+      // A Save with _keyEdited = false preserves whatever the
+      // server already has — the storage-write side-effect is the
+      // only way the Settings page would otherwise read "no AI
+      // configured" before the user actually committed.
+      if (_keyEdited) {
+        await store.writeKey(_provider, _typedKey);
       }
       if (!mounted) return;
       ref.invalidate(aiConfigProvider);
@@ -179,15 +266,20 @@ class _AiModelFormState extends ConsumerState<_AiModelForm> {
     }
   }
 
-  Future<void> _clearKey() async {
-    final store = await ref.read(aiKeyStoreProvider.future);
-    await store.writeKey(_provider, '');
-    if (!mounted) return;
+  /// Stage-only clear. Does NOT touch secure storage — Save is the
+  /// only path that persists. Tapping X + Back is a no-op against the
+  /// cloud record; tapping X + Save deletes the stored key. This is
+  /// what fixes the "I tapped Clear without saving and now Settings
+  /// says no AI configured" complaint — the previous version called
+  /// `writeKey('')` and `invalidate(aiConfigProvider)` eagerly, which
+  /// is exactly the wrong side-effect to fire before Save.
+  void _clearKey() {
     setState(() {
-      _key.clear();
-      _keyEdited = false;
+      _typedKey = '';
+      _keyController.clear();
+      _lastKeyVisible = '';
+      _keyEdited = true;
     });
-    ref.invalidate(aiConfigProvider);
   }
 
   Future<void> _testConnection() async {
@@ -215,12 +307,13 @@ class _AiModelFormState extends ConsumerState<_AiModelForm> {
       return;
     }
     final store = await ref.read(aiKeyStoreProvider.future);
-    // Use the user's input only when they actually typed something.
-    // The pre-filled dots are a placeholder — they aren't a real key,
-    // so falling back to secure storage on Test keeps the API call
-    // working even when the user hasn't touched the field.
-    final apiKey = _keyEdited && _key.text.trim().isNotEmpty
-        ? _key.text.trim()
+    // Use the user's staged input only when they actually typed or
+    // pasted something. The pre-filled dots / empty buffer are
+    // not a real key, so falling back to secure storage on Test
+    // keeps the connection check working with the previously saved
+    // key even when the user hasn't touched the field.
+    final apiKey = _keyEdited && _typedKey.isNotEmpty
+        ? _typedKey
         : (await store.readKey(_provider)) ?? '';
     if (apiKey.isEmpty) {
       setState(() => _test = const _TestFailed('No API key yet — paste one above.'));
@@ -355,26 +448,16 @@ class _AiModelFormState extends ConsumerState<_AiModelForm> {
               const SizedBox(height: AppSpacing.sm),
               RepaintBoundary(
                 child: TextField(
-                  controller: _key,
-                  // Any actual char typed counts as an edit — pre-filled
-                  // dots and the eye-toggle do NOT. `_saveAll` reads this
-                  // flag to decide whether to persist a new key.
-                  //
-                  // First keystroke clears the placeholder so the saved
-                  // key isn't "••••" + real chars. Mirrors how iOS /
-                  // browser password fields behave when a stored
-                  // password is pre-filled and the user starts typing.
-                  onChanged: (v) {
-                    if (!_keyEdited && v.startsWith(_keyPlaceholder)) {
-                      final stripped = v.substring(_keyPlaceholder.length);
-                      _key.text = stripped;
-                      _key.selection = TextSelection.collapsed(
-                        offset: stripped.length,
-                      );
-                    }
-                    _keyEdited = true;
-                  },
-                  obscureText: _obscureKey,
+                  controller: _keyController,
+                  // Always-obscured: there is no eye / copy / paste-
+                  // preview toggle on purpose. The visible text is
+                  // owned by _onKeyChanged — Flutter lets us type
+                  // freely but forces the controller text back to
+                  // the placeholder after every keystroke, so the
+                  // user can never see (and can never reveal) the
+                  // chars they typed/pasted. The actual buffer
+                  // lives in [_typedKey] and is what gets persisted.
+                  onChanged: _onKeyChanged,
                   keyboardType: TextInputType.visiblePassword,
                   autocorrect: false,
                   enableSuggestions: false,
@@ -383,31 +466,15 @@ class _AiModelFormState extends ConsumerState<_AiModelForm> {
                   ],
                   decoration: InputDecoration(
                     labelText: 'Paste your key',
-                    hintText: 'Stored on-device, never sent to us',
-                    suffixIcon: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        // Clear-key button. Hidden until the field has
-                        // any content (typed chars or pre-filled dots).
-                        // Tapping it explicitly empties the stored key
-                        // for the current provider — the gesture that
-                        // an empty field used to imply before we added
-                        // the dot placeholder.
-                        if (_key.text.isNotEmpty)
-                          IconButton(
+                    helperText:
+                        'Always shown as dots — clear (X) + Save to delete',
+                    suffixIcon: _keyController.text.isEmpty
+                        ? null
+                        : IconButton(
                             tooltip: 'Clear key',
                             icon: const Icon(Icons.close_rounded),
                             onPressed: _clearKey,
                           ),
-                        IconButton(
-                          icon: Icon(_obscureKey
-                              ? Icons.visibility_rounded
-                              : Icons.visibility_off_rounded),
-                          onPressed: () =>
-                              setState(() => _obscureKey = !_obscureKey),
-                        ),
-                      ],
-                    ),
                   ),
                 ),
               ),
