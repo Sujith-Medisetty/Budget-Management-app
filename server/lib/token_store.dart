@@ -34,9 +34,9 @@ class BackupPrefs {
     this.hour = 22,
     this.minute = 0,
     this.frequency = 'daily',
-    this.notifyComplete = false,
-    this.notifyFailed = false,
-    this.notifyRestoreComplete = false,
+    this.notifyComplete = true,
+    this.notifyFailed = true,
+    this.notifyRestoreComplete = true,
   });
 
   /// Whether the user has auto-backup turned on. Drives whether the
@@ -109,10 +109,14 @@ class BackupPrefs {
         // anything we don't recognise so a future enum value being
         // added server-side doesn't crash pre-upgrade clients.
         frequency: j['frequency'] as String? ?? 'daily',
-        notifyComplete: j['notifyComplete'] as bool? ?? false,
-        notifyFailed: j['notifyFailed'] as bool? ?? false,
+        // Notification banners default ON so fresh installs see the
+        // full backup lifecycle (complete / failed / restore-complete)
+        // without having to open the Backup screen. The user can opt
+        // out individually from the Backup screen.
+        notifyComplete: j['notifyComplete'] as bool? ?? true,
+        notifyFailed: j['notifyFailed'] as bool? ?? true,
         notifyRestoreComplete:
-            j['notifyRestoreComplete'] as bool? ?? false,
+            j['notifyRestoreComplete'] as bool? ?? true,
       );
 }
 
@@ -256,20 +260,21 @@ class AccountRecord {
 /// the previous month's auto-created budget), and the sign-in path
 /// also runs `ensureCurrentMonthBudget` so a brand-new account that
 /// lands mid-month still gets an `"October Expenses"` row
-/// immediately. Defaults to OFF — auto-create is opt-in, and the
+/// immediately. Defaults to ON — most users want the auto-create;
+/// opt-out is for users who'd rather manage budgets by hand. The
 /// PATCH handler runs `ensureCurrentMonthBudget` as a side-effect
 /// when the toggle flips ON for a user who hasn't already got a row
 /// for the current month. Toggling OFF is intentionally non-
 /// destructive: pre-existing budgets (server-side mirrors or device-
 /// side rows) are never deleted or modified.
 class BudgetPrefs {
-  const BudgetPrefs({this.autoMonthlyBudget = false});
+  const BudgetPrefs({this.autoMonthlyBudget = true});
 
   /// Whether to auto-create a new monthly budget on the 1st of every
   /// month (server-side cron) and on sign-in / PATCH-flip if the
-  /// current month's row is missing. The phone is still the editor —
-  /// toggling this OFF doesn't delete already-created budgets, just
-  /// stops new ones from being minted server-side.
+  /// current month's row is missing. Defaults ON; the phone is still
+  /// the editor — toggling this OFF doesn't delete already-created
+  /// budgets, just stops new ones from being minted server-side.
   final bool autoMonthlyBudget;
 
   BudgetPrefs copyWith({bool? autoMonthlyBudget}) {
@@ -283,7 +288,7 @@ class BudgetPrefs {
       };
 
   factory BudgetPrefs.fromJson(Map<String, dynamic> j) => BudgetPrefs(
-        autoMonthlyBudget: j['autoMonthlyBudget'] as bool? ?? false,
+        autoMonthlyBudget: j['autoMonthlyBudget'] as bool? ?? true,
       );
 }
 

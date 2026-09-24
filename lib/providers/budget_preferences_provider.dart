@@ -16,13 +16,16 @@ import 'providers.dart';
 /// gives the user a single undo path (cancel = Back) for every
 /// per-user pref change.
 ///
-/// Default is OFF — auto-create is opt-in. Flipping the toggle ON
-/// from the Settings screen is a one-tap "make me a budget for this
-/// month" affordance: the server's PATCH handler detects the
-/// false→true transition and runs `ensureCurrentMonthBudget` as a
-/// side-effect, returning the minted row in the response so the
-/// mobile can mirror it locally. Toggling OFF is intentionally
-/// non-destructive — existing budgets are never deleted or modified.
+/// Default is ON. Most users want a fresh "Month Expenses" budget
+/// ready to go each month, so we make it the default and let the
+/// Settings screen toggle it OFF for users who'd rather opt out. The
+/// first-time-load path leaves the toggle ON with no current-month
+/// budget row yet — when the user toggles it ON from OFF and saves,
+/// the server's PATCH handler detects the false→true transition and
+/// runs `ensureCurrentMonthBudget` as a side-effect, returning the
+/// minted row in the response so the mobile can mirror it locally.
+/// Toggling OFF is intentionally non-destructive — existing budgets
+/// are never deleted or modified.
 ///
 /// Storage: `accounts.budget_prefs` JSONB column on the server
 /// (default `{ "autoMonthlyBudget": false }`). The Settings screen
@@ -40,16 +43,16 @@ class BudgetPreferences {
 
   /// Whether the server should auto-create a `"&lt;MonthName&gt;
   /// Expenses"` budget on the 1st of every month and on sign-in.
-  /// Default false — auto-create is opt-in. Flipping the toggle
-  /// ON runs the side-effect mint on the server; flipping OFF does
-  /// not delete or modify any existing budgets.
+  /// Default true — auto-create is opt-out. Flipping the toggle
+  /// OFF does not delete or modify any existing budgets; flipping
+  /// ON runs the side-effect mint on the server.
   final bool autoMonthlyBudget;
 
   final DateTime? lastSavedAt;
 
   /// True after the first `GET /accounts/<sub>` completed (success or
   /// failure). UI uses this to render a loading state on cold start
-  /// — before this flips, the toggle is the default value (`true`)
+  /// — before this flips, the toggle is the default value (true)
   /// and would lie to a user who has toggled it OFF on the server.
   final bool loaded;
 
@@ -71,7 +74,7 @@ class BudgetPreferences {
   }
 
   static const defaults = BudgetPreferences(
-    autoMonthlyBudget: false,
+    autoMonthlyBudget: true,
     loaded: false,
   );
 }

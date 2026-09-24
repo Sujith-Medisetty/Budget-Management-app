@@ -42,7 +42,7 @@ class _BudgetFormScreenState extends ConsumerState<BudgetFormScreen> {
     _period = b?.period ?? BudgetPeriod.monthly;
     _customStart = b?.startDate ?? DateTime.now();
     _customEnd = b?.endDate ?? DateTime.now().add(const Duration(days: 30));
-    _alertEvery = b?.alertEvery ?? false;
+    _alertEvery = b?.alertEvery ?? true;
     _alertThresholds = {...?b?.alertThresholds};
     if (_alertThresholds.isEmpty) _alertThresholds.addAll([80, 100]);
   }

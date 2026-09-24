@@ -86,23 +86,24 @@ class AccountRecord {
       // Unknown cadence values default to "daily" so a future server
       // enum can't crash pre-upgrade clients.
       backupFrequency: prefs['frequency'] as String? ?? 'daily',
-      // Notification banners default OFF. The user opts in via the
-      // Backup screen; defaulting them on spammed fresh installs with
-      // success/failure pings they didn't ask for.
-      backupNotifyComplete: asBool(prefs['notifyComplete']) ?? false,
-      backupNotifyFailed: asBool(prefs['notifyFailed']) ?? false,
+      // Notification banners default ON so a fresh install sees the full
+      // backup lifecycle (complete / failed / restore-complete) without
+      // having to dig into the Backup screen. The user can opt out
+      // individually from the Backup screen.
+      backupNotifyComplete: asBool(prefs['notifyComplete']) ?? true,
+      backupNotifyFailed: asBool(prefs['notifyFailed']) ?? true,
       backupNotifyRestoreComplete:
-          asBool(prefs['notifyRestoreComplete']) ?? false,
-      // Auto-monthly-budget toggle — defaults OFF to match the
+          asBool(prefs['notifyRestoreComplete']) ?? true,
+      // Auto-monthly-budget toggle — defaults ON to match the
       // server-side BudgetPrefs.fromJson default and the JSONB
-      // column default. Auto-create is opt-in: a fresh sign-up
-      // gets OFF, and the user explicitly flips the toggle from
-      // the Settings screen to enable it. The server's PATCH
-      // handler runs `ensureCurrentMonthBudget` as a side-effect
-      // on the false→true transition so the user gets a current-
-      // month budget in the same save.
+      // column default. A fresh sign-up gets the current-month
+      // budget minted on the next 1st-of-month cron; users who'd
+      // rather opt out flip the toggle from the Settings screen.
+      // The server's PATCH handler still runs `ensureCurrentMonthBudget`
+      // as a side-effect on the false→true transition so opting
+      // back in mints the row in the same save.
       budgetAutoMonthlyBudget:
-          asBool(budgetPrefs['autoMonthlyBudget']) ?? false,
+          asBool(budgetPrefs['autoMonthlyBudget']) ?? true,
       // IANA name captured at the device on every save. Missing
       // means legacy account (server defaults to UTC for those).
       timezone: j['timezone'] as String?,

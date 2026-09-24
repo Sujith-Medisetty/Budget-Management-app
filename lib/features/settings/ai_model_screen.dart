@@ -78,6 +78,11 @@ class _AiModelFormState extends ConsumerState<_AiModelForm> {
   bool _obscureKey = true;
   bool _saving = false;
   _TestState _test = const _TestIdle();
+  // True when the user actually typed new chars in the key field.
+  // Pre-filled dots don't count as an edit — only real input does.
+  // Without this flag, Save would overwrite the existing key whenever
+  // the user tapped Save without first clearing/replacing the dots.
+  bool _keyEdited = false;
 
   @override
   void initState() {
@@ -92,6 +97,28 @@ class _AiModelFormState extends ConsumerState<_AiModelForm> {
     _key = TextEditingController();
   }
 
+  /// Pre-fill the key controller with a fixed bullet placeholder so the
+  /// user sees a key is saved for this provider without revealing it.
+/// The actual key never leaves secure storage — only the placeholder
+/// reaches the form. `_keyEdited` stays false so Save won't overwrite
+/// the real key. Length is fixed (not key-length) to avoid leaking
+/// the stored key's size.
+  static const _keyPlaceholder = '••••••••••••';
+
+  Future<void> _prefillKeyDots() async {
+    if (_key.text.isNotEmpty) return;
+    final store = await ref.read(aiKeyStoreProvider.future);
+    final existing = await store.readKey(_provider);
+    if (!mounted || existing == null || existing.isEmpty) return;
+    setState(() => _key.text = _keyPlaceholder);
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _prefillKeyDots();
+  }
+
   @override
   void dispose() {
     _model.dispose();
@@ -102,21 +129,30 @@ class _AiModelFormState extends ConsumerState<_AiModelForm> {
 
   bool get _isCustom => _provider == CloudProvider.custom;
 
+  /// Provider / model / base-URL changes are local-form state ONLY —
+  /// they must not persist until the user taps Save. Earlier versions
+  /// of this handler called `store.writeProvider(p)` eagerly, which
+  /// meant tapping a different provider tile overwrote the stored
+  /// provider before the user could save (and left the new provider
+  /// with no key, which made Settings show "AI model not configured").
   Future<void> _onProviderChanged(CloudProvider p) async {
     setState(() {
       _provider = p;
-      // Reset model name to the new provider's default; the user can
-      // always edit it again. Skip for custom since we don't know the
-      // user's model yet — leave whatever they typed.
+      // Clear the key placeholder on provider change — the existing
+      // key (if any) belongs to the OLD provider. The placeholder
+      // will refill for the new provider once hadChangeDependencies
+      // re-runs.
+      _key.clear();
+      _keyEdited = false;
       if (p != CloudProvider.custom) _model.text = p.defaultModel;
+      // baseUrl is custom-only; clear it whenever we leave custom
+      // OR enter custom from another provider so a stale URL doesn't
+      // leak into the save path. `_saveAll` only writes baseUrl when
+      // `_isCustom` is true, but clearing here keeps the form honest.
+      _baseUrl.clear();
     });
-    final store = await ref.read(aiKeyStoreProvider.future);
-    await store.writeProvider(p);
-    if (p != CloudProvider.custom) {
-      await store.writeModel(p.defaultModel);
-    }
     if (!mounted) return;
-    ref.invalidate(aiConfigProvider);
+    await _prefillKeyDots();
   }
 
   Future<void> _saveAll() async {
@@ -127,18 +163,31 @@ class _AiModelFormState extends ConsumerState<_AiModelForm> {
       await store.writeProvider(_provider);
       await store.writeModel(_model.text.trim());
       await store.writeBaseUrl(_isCustom ? _baseUrl.text.trim() : null);
-      await store.writeKey(_provider, _key.text.trim());
+      // Only persist the key if the user actually typed new chars.
+      // If they left the dots alone (or the field is empty), the
+      // stored key survives. Empty + has-existing-key ≠ delete: that
+      // gesture is reserved for the explicit "Clear key" button below.
+      if (_keyEdited && _key.text.trim().isNotEmpty) {
+        await store.writeKey(_provider, _key.text.trim());
+      }
       if (!mounted) return;
       ref.invalidate(aiConfigProvider);
       showPocketSnackBar(context, 'Saved');
-      // Pop on success so the user lands back on Settings immediately.
-      // Writes are local + synchronous (SharedPreferences), so the
-      // snackbar plus pop is the success signal — no failure path
-      // to worry about here.
       Navigator.of(context).pop(true);
     } finally {
       if (mounted) setState(() => _saving = false);
     }
+  }
+
+  Future<void> _clearKey() async {
+    final store = await ref.read(aiKeyStoreProvider.future);
+    await store.writeKey(_provider, '');
+    if (!mounted) return;
+    setState(() {
+      _key.clear();
+      _keyEdited = false;
+    });
+    ref.invalidate(aiConfigProvider);
   }
 
   Future<void> _testConnection() async {
@@ -166,7 +215,11 @@ class _AiModelFormState extends ConsumerState<_AiModelForm> {
       return;
     }
     final store = await ref.read(aiKeyStoreProvider.future);
-    final apiKey = _key.text.trim().isNotEmpty
+    // Use the user's input only when they actually typed something.
+    // The pre-filled dots are a placeholder — they aren't a real key,
+    // so falling back to secure storage on Test keeps the API call
+    // working even when the user hasn't touched the field.
+    final apiKey = _keyEdited && _key.text.trim().isNotEmpty
         ? _key.text.trim()
         : (await store.readKey(_provider)) ?? '';
     if (apiKey.isEmpty) {
@@ -303,6 +356,24 @@ class _AiModelFormState extends ConsumerState<_AiModelForm> {
               RepaintBoundary(
                 child: TextField(
                   controller: _key,
+                  // Any actual char typed counts as an edit — pre-filled
+                  // dots and the eye-toggle do NOT. `_saveAll` reads this
+                  // flag to decide whether to persist a new key.
+                  //
+                  // First keystroke clears the placeholder so the saved
+                  // key isn't "••••" + real chars. Mirrors how iOS /
+                  // browser password fields behave when a stored
+                  // password is pre-filled and the user starts typing.
+                  onChanged: (v) {
+                    if (!_keyEdited && v.startsWith(_keyPlaceholder)) {
+                      final stripped = v.substring(_keyPlaceholder.length);
+                      _key.text = stripped;
+                      _key.selection = TextSelection.collapsed(
+                        offset: stripped.length,
+                      );
+                    }
+                    _keyEdited = true;
+                  },
                   obscureText: _obscureKey,
                   keyboardType: TextInputType.visiblePassword,
                   autocorrect: false,
@@ -313,12 +384,29 @@ class _AiModelFormState extends ConsumerState<_AiModelForm> {
                   decoration: InputDecoration(
                     labelText: 'Paste your key',
                     hintText: 'Stored on-device, never sent to us',
-                    suffixIcon: IconButton(
-                      icon: Icon(_obscureKey
-                          ? Icons.visibility_rounded
-                          : Icons.visibility_off_rounded),
-                      onPressed: () =>
-                          setState(() => _obscureKey = !_obscureKey),
+                    suffixIcon: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        // Clear-key button. Hidden until the field has
+                        // any content (typed chars or pre-filled dots).
+                        // Tapping it explicitly empties the stored key
+                        // for the current provider — the gesture that
+                        // an empty field used to imply before we added
+                        // the dot placeholder.
+                        if (_key.text.isNotEmpty)
+                          IconButton(
+                            tooltip: 'Clear key',
+                            icon: const Icon(Icons.close_rounded),
+                            onPressed: _clearKey,
+                          ),
+                        IconButton(
+                          icon: Icon(_obscureKey
+                              ? Icons.visibility_rounded
+                              : Icons.visibility_off_rounded),
+                          onPressed: () =>
+                              setState(() => _obscureKey = !_obscureKey),
+                        ),
+                      ],
                     ),
                   ),
                 ),
