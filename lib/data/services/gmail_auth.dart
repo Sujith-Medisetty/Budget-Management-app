@@ -7,9 +7,11 @@ import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:google_sign_in/google_sign_in.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../core/config.dart';
 import '../database/database_helper.dart';
+import 'ai_key_store.dart';
 
 /// Owns the Google Sign-In lifecycle for Gmail capture.
 ///
@@ -368,9 +370,18 @@ class GmailAuth {
     // sequential code, a flaky network added 5-15 s of perceived
     // hang during sign-out.
     if (token != null) {
+      // Server's /oauth/signout reads `apiToken` from the body, not
+      // the Authorization header — sending a header-only request
+      // returns 400 and silently skips the entire wipe trail (the
+      // /oauth/signout handler unconditionally checks the body field
+      // and `deleteAccountCompletely` never runs). Without this body
+      // the Postgres row + R2 backup + Gmail filters all survive
+      // sign-out, so the next sign-in resurrects the user's filters
+      // and backup prefs verbatim.
       unawaited(_bestEffortPost(
         '$kServerUrl/oauth/signout',
         headers: {'authorization': 'Bearer $token'},
+        json: {'apiToken': token},
       ));
       if (fcmToken != null) {
         unawaited(_bestEffortPost(
@@ -525,9 +536,88 @@ class GmailAuth {
     }
   }
 
+  /// Drops every piece of locally-cached user data on sign-out:
+  ///   - the auth keys (apiToken, account email) — they identify
+  ///     the signed-in account, so they MUST go
+  ///   - SharedPreferences keys tied to the account (filter-rules
+  ///     mirror, last-sync watermark, AI provider/model/base-url)
+  ///   - AI provider secret keys in secure storage — keyed by
+  ///     provider name, so the user can rotate without losing
+  ///     siblings; we sweep all of them since we don't know which
+  ///     one the previous user picked
+  ///
+  /// What's NOT cleared: theme mode (purely cosmetic device UX) and
+  /// the cached FCM token (Firebase regenerates it lazily, but
+  /// keeping the cached copy avoids a one-render spinner on the next
+  /// cold start).
+  ///
+  /// `pocket.onboarding_completed` IS cleared — sign-out means the
+  /// next signer-in is a fresh user and re-runs onboarding so they
+  /// see the current Gmail-mandatory copy and walk through the
+  /// "connect Gmail → AI key → done" flow before the app opens up.
+  ///
+  /// `filter_rules_local_cache` is moved to a separate
+  /// `filter_rules_permanent_backup` key before the wipe so the next
+  /// sign-in can restore the rules to the local UI. The server-side
+  /// `/oauth/signout` keeps the Gmail filters alone (and the mobile
+  /// seeds `accounts.filterRules` from this backup too, so cross-
+  /// device sync works on the next install). Explicit
+  /// `/account/delete` (which calls signOut internally) clears both
+  /// keys — that path is an intentional end-of-life, not a pause.
+  ///
+  /// Each section runs in its own try/catch so a partial failure
+  /// (e.g. shared-prefs file locked by another isolate) doesn't
+  /// strand a different category behind it.
   Future<void> _wipeAuthState() async {
-    await _secure.delete(key: _kApiToken);
-    await _secure.delete(key: _kAccountEmail);
+    try {
+      await _secure.delete(key: _kApiToken);
+      await _secure.delete(key: _kAccountEmail);
+    } catch (e) {
+      if (kDebugMode) debugPrint('[gmail] _wipeAuthState: secure delete failed: $e');
+    }
+
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      // Hand the working copy of the rules to the permanent backup
+      // slot BEFORE we drop them from the working slot — the
+      // `_restoreFilterRulesBackupIfPresent` step in
+      // `autoRestoreAfterSignIn` reads from there on the next
+      // sign-in.
+      final rulesBackup =
+          prefs.getString('filter_rules_local_cache');
+      if (rulesBackup != null && rulesBackup.isNotEmpty) {
+        await prefs.setString(
+            'filter_rules_permanent_backup', rulesBackup);
+      }
+      await prefs.remove('filter_rules_local_cache');
+      await prefs.remove('gmail_last_sync_ms');
+      await prefs.remove('pocket.onboarding_completed');
+    } catch (e) {
+      if (kDebugMode) debugPrint('[gmail] _wipeAuthState: prefs remove failed: $e');
+    }
+
+    try {
+      // Sweeps the four AI SharedPreferences keys AND every
+      // ai_key_<provider> secure-storage entry in one call.
+      await AiKeyStore.open().then((s) => s.clearAll());
+    } catch (e) {
+      if (kDebugMode) debugPrint('[gmail] _wipeAuthState: AI store clear failed: $e');
+    }
+  }
+
+  /// Companion of `_wipeAuthState`: called by [deleteAccount] (the
+  /// explicit /account/delete flow) so the permanent backup doesn't
+  /// outlive the user. The plain /oauth/signout path preserves the
+  /// backup so the next sign-in can rehydrate the rules.
+  Future<void> wipeFilterRulesBackup() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.remove('filter_rules_permanent_backup');
+    } catch (e) {
+      if (kDebugMode) {
+        debugPrint('[gmail] wipeFilterRulesBackup failed: $e');
+      }
+    }
   }
 
   /// Decodes the apiToken payload without verifying the signature.

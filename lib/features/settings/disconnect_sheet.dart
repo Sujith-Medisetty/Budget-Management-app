@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/theme/app_theme.dart';
 import '../../core/widgets/loading_button.dart';
+import '../../providers/data_providers.dart';
 import '../../providers/providers.dart';
 
 /// Bottom sheet that asks the user what to do with their cloud
@@ -82,6 +83,11 @@ class _DisconnectSheetState extends ConsumerState<_DisconnectSheet> {
 
     if (!mounted) return;
     ref.invalidate(gmailConnectedProvider);
+    // Drop every per-user provider's cached state so the next
+    // render can't repaint with old filter rules / backup prefs /
+    // transactions even if a dismissed route is briefly still
+    // mounted while the home gate fires.
+    invalidateUserStateProviders(ref);
     Navigator.of(context).pop();
     // cloudMsg is null for the "just sign out" branch (no cloud call
     // was made). Avoid printing literal "null" — drop the suffix when

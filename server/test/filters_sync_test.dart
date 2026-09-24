@@ -85,6 +85,7 @@ class _FakeGmail extends GmailFilterSync {
   @override
   Future<List<FilterRule>> listExistingFilters({
     List<Map<String, dynamic>>? injected,
+    String? pocketLabelId,
   }) async {
     if (listShouldThrow != null) throw listShouldThrow!;
     if (importableFilters != null) return importableFilters!;

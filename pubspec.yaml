@@ -60,15 +60,6 @@ dependencies:
   # Markdown rendering for AI text in chat + activity log
   flutter_markdown: ^0.7.4+3
 
-  # On-device speech-to-text for the agent chat input. Uses Android's
-  # built-in SpeechRecognizer (Google's STT engine on Pixel devices) and
-  # iOS native SFSpeechRecognizer — both are accurate enough for
-  # dictating natural-language agent questions without sending audio to
-  # the cloud. Permission is requested lazily on first mic tap; the
-  # package falls back to a graceful "tap-to-type" UI when no engine is
-  # available.
-  speech_to_text: ^7.0.0
-
   # Device-local IANA timezone lookup. The Backup screen captures the
   # user's `America/Chicago`-style name on every save and ships it in
   # PATCH /accounts/<sub> so the per-user systemd timer's UTC

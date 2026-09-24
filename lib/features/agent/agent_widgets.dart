@@ -2093,6 +2093,10 @@ Future<String> _execDisconnectGmail(WidgetRef ref, Map<String, Object?> p) async
   final gmail = ref.read(gmailAuthProvider);
   await gmail.signOut();
   ref.invalidate(gmailConnectedProvider);
+  // Drop per-user cached state so the home gate's re-render can't
+  // briefly repaint with old filter rules / backup prefs while
+  // OnboardingScreen takes over.
+  invalidateUserStateProviders(ref);
   return 'Disconnected Gmail';
 }
 

@@ -139,14 +139,20 @@ class AgentSuggestionsNotifier extends AsyncNotifier<List<String>> {
 /// The configured cloud parser. Throws if the AI key store isn't ready
 /// or if no key is set — the Agent screen catches this to render the
 /// "Configure AI" empty state.
+///
+/// Uses [AiKeyStore.effectiveKey] (not `readKey`) so a freshly-
+/// installed APK with only the bundled baked key still resolves to
+/// a usable parser. Without this, the agent would refuse to start
+/// until the user typed their own key into secure storage — which
+/// defeats the whole "share the APK with friends" flow.
 final cloudParserProvider = FutureProvider<CloudAiParser>((ref) async {
   final config = await ref.watch(aiConfigProvider.future);
   if (!config.hasKey) {
     throw const AgentMissingKeyException();
   }
   final store = await ref.watch(aiKeyStoreProvider.future);
-  final key = await store.readKey(config.provider);
-  if (key == null || key.isEmpty) {
+  final key = await store.effectiveKey(config.provider);
+  if (key.isEmpty) {
     throw const AgentMissingKeyException();
   }
   return CloudAiParser(config: config, apiKey: key);

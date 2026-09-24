@@ -1,4 +1,6 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import '../data/models/ai_log_entry.dart';
 import '../data/models/budget.dart';
@@ -85,6 +87,35 @@ void syncGmailOnResume(WidgetRef ref) {
   ref.read(gmailSyncProvider).fetchNew().catchError((_) => 0);
 }
 
+/// If a permanent filter-rules backup exists from a previous sign-out
+/// (`_wipeAuthState` in `gmail_auth.dart` parked the working-copy
+/// rules under `filter_rules_permanent_backup` before wiping the
+/// local mirror and the working slot), restore it now — both to the
+/// local mirror and to the server's `accounts.filterRules` column so
+/// cross-device sync still works.
+///
+/// The restore runs BEFORE the providers below are invalidated so
+/// the rebuild reads from a server row + local mirror that already
+/// have the rules in them, rather than a brief empty state. Best-
+/// effort: the helpers are silent on failure because the manual
+/// "Restore from cloud" path catches anything we miss.
+Future<void> _restoreFilterRulesBackupIfPresent(WidgetRef ref) async {
+  try {
+    final prefs = await SharedPreferences.getInstance();
+    final backup = prefs.getString('filter_rules_permanent_backup');
+    if (backup == null || backup.isEmpty) return;
+    // Server takes a JSON string. The local mirror stores the same
+    // string verbatim, so the two writes are byte-identical.
+    await prefs.setString('filter_rules_local_cache', backup);
+    await ref.read(accountsRepoProvider).updateFilterRules(backup);
+    await prefs.remove('filter_rules_permanent_backup');
+  } catch (e) {
+    if (kDebugMode) {
+      debugPrint('[filter-rules] backup restore failed: $e');
+    }
+  }
+}
+
 /// Pulls the user's cloud backup into local SQLite after a fresh
 /// sign-in so the phone matches the authoritative snapshot. Used by
 /// every place that calls `GmailAuth.signIn()` (settings, onboarding,
@@ -115,6 +146,11 @@ Future<BackupResult> autoRestoreAfterSignIn(WidgetRef ref) async {
   // first paint, so we invalidate them here too so the very first
   // render after this call reflects the just-hydrated state.
   await ref.read(accountHydratorProvider).hydrate();
+  // Restore any filter-rules backup parked by `_wipeAuthState` on
+  // the previous sign-out. Must run BEFORE the invalidate below so
+  // `gmailFilterRulesProvider` reads from a server row + local mirror
+  // that already have the rules in them.
+  await _restoreFilterRulesBackupIfPresent(ref);
   ref.invalidate(backupPreferencesProvider);
   ref.invalidate(gmailFilterRulesProvider);
   // Refresh the budget-prefs toggle from the freshly-hydrated
@@ -135,4 +171,35 @@ Future<BackupResult> autoRestoreAfterSignIn(WidgetRef ref) async {
     invalidateDataProviders(ref);
   }
   return result;
+}
+
+/// Wipe every provider that holds per-user state. Called from both
+/// signout paths (the disconnect sheet and the agent's disconnect
+/// command) right after `GmailAuth.signOut()` completes, so the
+/// in-memory cache can't flash old filter rules / backup prefs /
+/// transactions to the UI between signout and the home-gate firing.
+///
+/// Why not just rely on `gmailConnectedProvider` invalidation: the
+/// home gate kicks the user to OnboardingScreen, but the underlying
+/// providers (e.g. `gmailFilterRulesProvider`) keep their cached
+/// state alive until garbage-collected. A back-navigation to
+/// Settings mid-transition — or any consumer that's still mounted in
+/// a dismissed route — could otherwise repaint with stale rules. We
+/// drop them now so the rebuild reads from empty stores.
+///
+/// `notificationsEnabledProvider` is intentionally NOT in this list —
+/// it mirrors the system permission grant, which doesn't change on
+/// signout. Resetting it would just force a one-frame spinner on the
+/// next render for no benefit.
+void invalidateUserStateProviders(WidgetRef ref) {
+  ref.invalidate(activeBudgetProvider);
+  ref.invalidate(budgetsProvider);
+  ref.invalidate(budgetTransactionsProvider);
+  ref.invalidate(transactionsProvider);
+  ref.invalidate(aiLogProvider);
+  ref.invalidate(aiConfigProvider);
+  ref.invalidate(gmailFilterRulesProvider);
+  ref.invalidate(backupPreferencesProvider);
+  ref.invalidate(budgetPreferencesProvider);
+  ref.invalidate(ruleSyncServiceProvider);
 }

@@ -244,6 +244,15 @@ class GmailFilterSync {
   /// without this, filters set up outside Pocket would never appear
   /// in the app's Email filters screen.
   ///
+  /// When [pocketLabelId] is provided, filters whose action doesn't
+  /// add that label are excluded — those are Gmail-native filters
+  /// the user created by hand and aren't owned by Pocket. Used by
+  /// the OAuth exchange to recover rules after a sign-out wiped
+  /// Postgres: we know those rules must have a Pocket label because
+  /// Pocket is the only thing that creates filters with that label.
+  /// When [pocketLabelId] is null, every filter is returned (the
+  /// /filters/status import-everything case).
+  ///
   /// Each Gmail filter maps to one [FilterRule]:
   ///   - `from`     → `sender`   (contains matchType)
   ///   - `subject`  → `subject`  (contains matchType)
@@ -257,9 +266,14 @@ class GmailFilterSync {
   /// (account has no filters) also returns the empty list.
   Future<List<FilterRule>> listExistingFilters({
     List<Map<String, dynamic>>? injected,
+    String? pocketLabelId,
   }) async {
     if (injected != null) {
-      return injected.map(_ruleFromGmailFilter).toList(growable: false);
+      var raw = injected;
+      if (pocketLabelId != null) {
+        raw = raw.where((f) => _hasPocketLabel(f, pocketLabelId)).toList();
+      }
+      return raw.map(_ruleFromGmailFilter).toList(growable: false);
     }
     if (config?.gmailTestMode ?? false) return const <FilterRule>[];
     final res = await _http.get(
@@ -275,10 +289,24 @@ class GmailFilterSync {
     }
     final json = jsonDecode(res.body) as Map<String, dynamic>;
     final list = json['filter'] as List<dynamic>? ?? const <dynamic>[];
-    return list
-        .whereType<Map<String, dynamic>>()
-        .map(_ruleFromGmailFilter)
-        .toList(growable: false);
+    var raw = list.whereType<Map<String, dynamic>>();
+    if (pocketLabelId != null) {
+      raw = raw.where((f) => _hasPocketLabel(f, pocketLabelId));
+    }
+    return raw.map(_ruleFromGmailFilter).toList(growable: false);
+  }
+
+  /// True if [filter]'s `action.addLabelIds` contains [pocketLabelId].
+  /// Filters Pocket created have this label by construction; Gmail-
+  /// native filters the user made by hand don't, so the OAuth-exchange
+  /// recovery path skips them.
+  bool _hasPocketLabel(
+      Map<String, dynamic> filter, String pocketLabelId) {
+    final action = (filter['action'] as Map?)?.cast<String, dynamic>();
+    if (action == null) return false;
+    final labels = action['addLabelIds'] as List?;
+    if (labels == null) return false;
+    return labels.contains(pocketLabelId);
   }
 
   /// Translate one Gmail-side filter object into a [FilterRule].

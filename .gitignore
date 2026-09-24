@@ -60,3 +60,11 @@ app.*.map.json
 
 # Pocket — Oracle VM deploy artifacts
 pocket-vm-key*
+
+# Pocket — build-time baked API keys (see build_keys.env.example).
+# Not a secret — anyone with the APK can extract these — but kept
+# out of git so a `git status` doesn't accidentally include them.
+/build_keys.env
+
+# Pocket — Gradle build reports (not source)
+android/build/

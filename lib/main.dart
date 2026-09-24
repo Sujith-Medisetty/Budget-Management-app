@@ -490,7 +490,18 @@ class PocketApp extends ConsumerWidget {
     ref.watch(fcmBridgeProvider);
 
     final themeMode = ref.watch(themeProvider);
-    final onboarding = ref.watch(onboardingCompletedProvider);
+    // Two-part gate. Gmail being connected is necessary but not
+    // sufficient — once `signIn` writes the apiToken to SecureStorage
+    // mid-wizard, Gmail is connected but the user still needs to
+    // walk through the AI setup, notification permission, and final
+    // "Done" steps. Routing purely on Gmail would dump the user into
+    // `MainShell` the instant sign-in completes, silently skipping
+    // every remaining wizard page. The `onboardingCompletedProvider`
+    // is the authoritative "the user has finished the whole wizard"
+    // signal — only true after they tap "Open Dashboard" on the final
+    // step.
+    final gmail = ref.watch(gmailConnectedProvider);
+    final onboardingCompleted = ref.watch(onboardingCompletedProvider);
 
     return MaterialApp(
       title: 'Pocket',
@@ -498,14 +509,19 @@ class PocketApp extends ConsumerWidget {
       theme: AppTheme.light(),
       darkTheme: AppTheme.dark(),
       themeMode: themeMode,
-      home: onboarding.when(
-        // Brief splash while the prefs read resolves. Avoids flashing
-        // the dashboard before we know whether to show onboarding.
+      home: gmail.when(
+        // Brief splash while the SecureStorage read resolves. Avoids
+        // flashing the dashboard before we know whether to gate.
         loading: () => const _BootSplash(),
         error: (e, _) => _BootError(message: e.toString()),
-        data: (completed) => completed
-            ? const MainShell()
-            : const OnboardingScreen(),
+        data: (_) => onboardingCompleted.when(
+          loading: () => const _BootSplash(),
+          // SharedPreferences read failing is catastrophic — drop
+          // the user on the wizard and let them walk it again.
+          error: (_, _) => const OnboardingScreen(),
+          data: (done) =>
+              done ? const MainShell() : const OnboardingScreen(),
+        ),
       ),
     );
   }

@@ -174,7 +174,7 @@ Future<void> main(List<String> args) async {
           oauthExchange(config, tokenStore, cipher, tokenAuth, watch,
               firebaseMinter: firebaseMinter))
       ..post('/oauth/signout',
-          oauthSignout(config, tokenStore))
+          oauthSignout(config, backupScheduler: backupScheduler))
       ..post('/auth/firebase-token',
           firebaseTokenHandler(tokenAuth, firebaseMinter))
       ..post('/devices/register',

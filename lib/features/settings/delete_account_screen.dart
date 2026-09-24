@@ -4,6 +4,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../core/theme/app_theme.dart';
 import '../../core/widgets/loading_button.dart';
 import '../../core/widgets/pocket_snackbar.dart';
+import '../../providers/data_providers.dart';
 import '../../providers/providers.dart';
 
 /// User-driven nuclear wipe.
@@ -98,6 +99,8 @@ class _DeleteAccountScreenState extends ConsumerState<DeleteAccountScreen> {
     final svc = ref.read(accountServiceProvider);
     final result = await svc.deleteAccount();
     if (!mounted) return;
+    ref.invalidate(gmailConnectedProvider);
+    invalidateUserStateProviders(ref);
     // Whether the call landed on the server or got rate-limited by
     // the network, the user wanted out — push them off the Settings
     // stack and back to the login screen. The login flow already

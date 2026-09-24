@@ -14,18 +14,21 @@ import 'default_budget.dart';
 ///
 ///   1. Welcome
 ///   2. Gmail — connect a Google account so Pocket can read transaction
-///      emails
-///   3. AI model (skippable)
-///   4. POST_NOTIFICATIONS permission (skippable)
+///      emails. Mandatory: every step past this is gated on Gmail
+///      being connected.
+///   3. AI key — paste an API key so Pocket can parse alerts (skippable)
+///   4. POST_NOTIFICATIONS permission (mandatory)
 ///   5. Done — auto-creates the default "[Month] Expenses" budget
 ///
-/// Every setup step is optional. The bottom button advances one page
-/// at a time — "Skip for now" skips *that step*, never the whole
-/// wizard — so the user always sees what they're turning down.
+/// Every step is reached via an explicit tap on the bottom-bar button
+/// — no auto-advance between steps. The user always sees the next
+/// page before choosing to move on. Gates (Gmail, Allow Notifications)
+/// disable the button until the underlying condition is met, but the
+/// gate itself never advances the page on its own.
 ///
-/// Each step's copy states the benefit AND the drawback of skipping
-/// so the user can make an informed choice instead of just tapping
-/// through.
+/// Each step's copy states the benefit AND the drawback of the
+/// underlying choice so the user can make an informed decision
+/// instead of just tapping through.
 class OnboardingScreen extends ConsumerStatefulWidget {
   const OnboardingScreen({super.key});
 
@@ -44,6 +47,20 @@ class _OnboardingScreenState extends ConsumerState<OnboardingScreen> {
   }
 
   Future<void> _next() async {
+    // Belt-and-braces: the bottom button is disabled when Gmail isn't
+    // connected, but `_next` is the single funnel so even if a future
+    // change re-enables the button by accident, the tap still no-ops
+    // instead of advancing past the Gmail gate. The same gate for
+    // Allow Notifications (index 3) — it's mandatory, so even if
+    // the bottom bar shows "Next" mid-transition, we no-op until
+    // permission is granted.
+    if (_index >= 1 &&
+        ref.read(gmailConnectedProvider).valueOrNull == null) {
+      return;
+    }
+    if (_index == 3 && !ref.read(_notifGrantedProvider)) {
+      return;
+    }
     if (_index < _kStepCount - 1) {
       await _controller.nextPage(
         duration: const Duration(milliseconds: 280),
@@ -80,7 +97,7 @@ class _OnboardingScreenState extends ConsumerState<OnboardingScreen> {
     final gmailAsync = ref.watch(gmailConnectedProvider);
     final aiCfg = ref.watch(aiConfigProvider);
     final notif = ref.watch(notificationsEnabledProvider);
-    if (!gmailAsync.hasValue || !aiCfg.hasValue || !notif.hasValue) {
+    if (!gmailAsync.hasValue || !notif.hasValue || !aiCfg.hasValue) {
       return Scaffold(
         appBar: AppBar(
           title: const Text('Welcome'),
@@ -101,6 +118,10 @@ class _OnboardingScreenState extends ConsumerState<OnboardingScreen> {
       3 => notifGranted,
       _ => false,
     };
+    // Gmail is mandatory: every step from Gmail onward is gated on
+    // Gmail being connected. The page itself blocks swipe-past, but
+    // this also feeds the bottom-bar label/enabled state.
+    final gmailBlocks = _index >= 1 && !gmailConnected;
     return Scaffold(
       appBar: AppBar(
         title: const Text('Welcome'),
@@ -119,7 +140,20 @@ class _OnboardingScreenState extends ConsumerState<OnboardingScreen> {
               child: PageView(
                 controller: _controller,
                 physics: const BouncingScrollPhysics(),
-                onPageChanged: (i) => setState(() => _index = i),
+                onPageChanged: (i) {
+                  // Gmail is mandatory — snap back if the user
+                  // swipes past step 1 (Gmail) without connecting.
+                  // Back-swipes and forward-to-step-1 are allowed.
+                  if (i >= 2 && !gmailConnected) {
+                    _controller.animateToPage(
+                      _index,
+                      duration: const Duration(milliseconds: 220),
+                      curve: Curves.easeOutCubic,
+                    );
+                    return;
+                  }
+                  setState(() => _index = i);
+                },
                 children: const [
                   _WelcomePage(),
                   _GmailPage(),
@@ -133,6 +167,7 @@ class _OnboardingScreenState extends ConsumerState<OnboardingScreen> {
               index: _index,
               onPrimary: _next,
               stepDone: stepDone,
+              gmailBlocks: gmailBlocks,
             ),
           ],
         ),
@@ -206,32 +241,53 @@ class _BottomBar extends StatelessWidget {
     required this.index,
     required this.onPrimary,
     required this.stepDone,
+    required this.gmailBlocks,
   });
   final int index;
   final VoidCallback onPrimary;
   final bool stepDone;
+  final bool gmailBlocks;
 
   @override
   Widget build(BuildContext context) {
-    // Three buckets:
+    // Buckets, in priority order:
+    //   - gmailBlocks: Gmail is mandatory and not yet connected — the
+    //     bottom button is disabled on every step from Gmail onward.
     //   - first page → "Get started"
     //   - last page  → "Open Dashboard"
+    //   - Allow Notifications (index 3) not granted → disabled with
+    //     a hint pointing the user at the page's own button. Mandatory:
+    //     budget alerts can't fire without POST_NOTIFICATIONS, so we
+    //     block advancing past this step.
     //   - middle page + step done   → "Next"
     //   - middle page + step not done → "Skip for now"
     final String label;
     final String? hint;
-    if (index == 0) {
+    final bool enabled;
+    if (gmailBlocks) {
+      label = 'Connect Gmail to continue';
+      hint = 'Gmail is required to use Pocket.';
+      enabled = false;
+    } else if (index == 0) {
       label = 'Get started';
       hint = null;
+      enabled = true;
     } else if (index == _kStepCount - 1) {
       label = 'Open Dashboard';
       hint = null;
+      enabled = true;
+    } else if (index == 3 && !stepDone) {
+      label = 'Allow notifications to continue';
+      hint = 'Tap "Allow notifications" above to grant the permission.';
+      enabled = false;
     } else if (stepDone) {
       label = 'Next';
       hint = 'Step done — move on to the next one.';
+      enabled = true;
     } else {
       label = 'Skip for now';
       hint = 'Skips this step only — you can set it up later in Settings.';
+      enabled = true;
     }
     return Padding(
       padding: const EdgeInsets.fromLTRB(
@@ -243,7 +299,7 @@ class _BottomBar extends StatelessWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          FilledButton(onPressed: onPrimary, child: Text(label)),
+          FilledButton(onPressed: enabled ? onPrimary : null, child: Text(label)),
           if (hint != null) ...[
             const SizedBox(height: AppSpacing.xs),
             Text(
@@ -507,13 +563,13 @@ class _GmailPageState extends ConsumerState<_GmailPage> {
   Future<void> _signIn() async {
     if (_busy) return;
     setState(() => _busy = true);
+    // Only the OAuth exchange gates the "Sign-in failed" snackbar.
+    // Every later step (cloud restore, gmailConnected invalidation) is
+    // best-effort — the user is signed in regardless and scaring them
+    // with a failure message after a successful sign-in would be
+    // misleading.
     try {
       await ref.read(gmailAuthProvider).signIn();
-      // Auto-restore the cloud snapshot so the freshly-connected
-      // device matches the user's authoritative state. First-time
-      // sign-ins return "No backup found" — silently ignored.
-      await autoRestoreAfterSignIn(ref);
-      ref.invalidate(gmailConnectedProvider);
     } catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -523,9 +579,27 @@ class _GmailPageState extends ConsumerState<_GmailPage> {
           ),
         );
       }
-    } finally {
       if (mounted) setState(() => _busy = false);
+      return;
     }
+    try {
+      await autoRestoreAfterSignIn(ref);
+    } catch (e) {
+      debugPrint('[onboarding] autoRestoreAfterSignIn failed: $e');
+    }
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(
+        content: Text('Gmail connected'),
+        duration: Duration(seconds: 2),
+      ),
+    );
+    // Invalidate so the bottom-bar button flips from disabled
+    // ("Connect Gmail to continue") to enabled ("Next"). The user
+    // stays on this page and taps to advance — no auto-advance.
+    if (!mounted) return;
+    ref.invalidate(gmailConnectedProvider);
+    if (mounted) setState(() => _busy = false);
   }
 
   @override
@@ -617,14 +691,28 @@ String _gmailSignInError(Object e) {
   return 'Sign-in failed. Please try again.';
 }
 
+class _BudgetAlertsPage extends ConsumerStatefulWidget {
+  const _BudgetAlertsPage();
+
+  @override
+  ConsumerState<_BudgetAlertsPage> createState() => _BudgetAlertsPageState();
+}
+
+/// AI key onboarding step. Watches `aiConfigProvider` so the bottom-bar
+/// "Next" label flips from "Skip for now" the moment the user saves a
+/// key in `AiModelScreen` and returns. Tapping the action button pushes
+/// the existing `AiModelScreen` (same screen the Settings tile opens) —
+/// keeping a single AI-key code path and avoiding a parallel onboarding
+/// form that could drift from the real Settings flow.
 class _AIPage extends ConsumerWidget {
   const _AIPage();
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final cfgAsync = ref.watch(aiConfigProvider);
-    final hasKey = cfgAsync.valueOrNull?.hasKey ?? false;
-    final isLoading = cfgAsync.isLoading;
+    final hasKey = ref.watch(aiConfigProvider).maybeWhen(
+          data: (c) => c.hasKey,
+          orElse: () => false,
+        );
     return _OnboardingScaffold(
       icon: Icons.psychology_rounded,
       title: 'Add an AI key?',
@@ -633,26 +721,15 @@ class _AIPage extends ConsumerWidget {
           'Everything runs on your phone; your key never leaves the device.',
       drawback: 'Without a key, notifications come in but never become '
           'transactions. You can still add expenses manually.',
-      actionLabel: isLoading
-          ? 'Loading…'
-          : hasKey
-              ? 'AI key saved ✓'
-              : 'Set up AI',
+      actionLabel: hasKey ? 'AI key saved ✓' : 'Set up AI',
       onAction: () {
-        if (isLoading || hasKey) return;
+        if (hasKey) return;
         Navigator.of(context).push(
           MaterialPageRoute(builder: (_) => const AiModelScreen()),
         );
       },
     );
   }
-}
-
-class _BudgetAlertsPage extends ConsumerStatefulWidget {
-  const _BudgetAlertsPage();
-
-  @override
-  ConsumerState<_BudgetAlertsPage> createState() => _BudgetAlertsPageState();
 }
 
 class _BudgetAlertsPageState extends ConsumerState<_BudgetAlertsPage> {

@@ -27,8 +27,12 @@ class ParserRouter {
       }
       return null;
     }
-    final key = await _store.readKey(config.provider);
-    if (key == null || key.isEmpty) {
+    // effectiveKey layers secure storage over the build-time baked
+    // key — see AiKeyStore.effectiveKey. Without the baked fallback
+    // a fresh install would drop the very first notification while
+    // the user is still on the consent / onboarding screens.
+    final key = await _store.effectiveKey(config.provider);
+    if (key.isEmpty) {
       if (kDebugMode) {
         debugPrint(
           '[ai] key missing for ${config.provider.name} — dropping '

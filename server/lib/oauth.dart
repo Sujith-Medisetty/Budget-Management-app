@@ -5,9 +5,12 @@ import 'package:logging/logging.dart';
 import 'package:shelf/shelf.dart';
 
 import 'auth.dart';
+import 'backup_scheduler.dart';
 import 'config.dart';
 import 'crypto.dart';
 import 'firebase_custom_token.dart';
+import 'gmail_filter_rules.dart';
+import 'gmail_filter_sync.dart';
 import 'gmail_labels.dart';
 import 'gmail_watch.dart';
 import 'token_store.dart';
@@ -136,38 +139,91 @@ Handler oauthExchange(
       }
     }
 
-    // Resurrect (existing.revoked), same-device re-auth (existing non-revoked),
-    // and first-ever sign-in (existing null) all share one write path —
-    // `existing.copyWith(...)` preserves the user's prefs across cases 1 and
-    // 2, and the constructor at the bottom handles case 3.
+    // Round-trip-preserve policy: if a row already exists for this
+    // `sub` (re-sign-in after a sign-out, or re-install on the same
+    // Google account), keep every per-user field the user has
+    // already configured — backupPrefs, budgetPrefs, timezone,
+    // filterRules, lastSyncAt, lastBackupAt, createdAt. Only the
+    // auth-side fields (refreshToken, lastWatchAt, fcmTokens,
+    // pocketLabelId, revoked) refresh on sign-in. The user's prefs
+    // are a continuity property of their Google account, not of the
+    // app install — losing them on every sign-in would force the
+    // user to reconfigure the Backup screen + Budget alerts +
+    // Filter rules after every disconnect.
+    //
+    // tokens.get is idempotent and returns null on first sign-in;
+    // `copyWith` then leaves the new defaults intact.
     final existing = await tokens.get(sub);
-    final AccountRecord record;
-    if (existing != null) {
-      record = existing.copyWith(
-        refreshToken: sealed,
-        email: email,
-        lastWatchAt: now,
-        revoked: false,
-        // Re-create label if it was missing or lost — the self-heal in
-        // pubsub_handler will do this anyway, but doing it on sign-in
-        // means the user gets label-mode filtering on the first push.
-        pocketLabelId: pocketLabelId ?? existing.pocketLabelId,
-      );
-    } else {
-      record = AccountRecord(
-        sub: sub,
-        refreshToken: sealed,
-        email: email,
-        lastWatchAt: now,
-        lastHistoryId: null,
-        fcmTokens: const {},
-        revoked: false,
-        pocketLabelId: pocketLabelId,
-      );
+    final record = (existing ??
+            AccountRecord(
+              sub: sub,
+              refreshToken: sealed,
+              email: email,
+              lastWatchAt: now,
+              lastHistoryId: null,
+              fcmTokens: const {},
+              revoked: false,
+              pocketLabelId: pocketLabelId,
+            ))
+        .copyWith(
+      refreshToken: sealed,
+      email: email,
+      lastWatchAt: now,
+      lastHistoryId: null,
+      // Wipe FCM tokens registered by old installs; /devices/register
+      // on this install re-adds the current device's token before
+      // the first push can land.
+      fcmTokens: const {},
+      revoked: false,
+      // pocketLabelId only refreshes if we successfully re-created
+      // the label above. Otherwise we keep whatever the previous
+      // sign-in recorded so Pub/Sub can still filter on it.
+      pocketLabelId: pocketLabelId ?? existing?.pocketLabelId,
+    );
+
+    // Gmail is the live source of truth for the user's filter rules —
+    // even if Postgres `filterRules` was wiped by an older buggy
+    // sign-out, the Gmail-side filters Pocket created on a previous
+    // sign-in are still there (we never delete them on signout).
+    // Recover them now so the user's saved config survives the
+    // sign-out / sign-in round-trip instead of landing them on an
+    // empty Email Filters screen. Toggle defaults to ON because the
+    // user clearly had filters active (otherwise Gmail filters would
+    // never have been created). Best-effort — any failure is logged
+    // and the user lands on whatever Postgres had (likely empty).
+    AccountRecord finalRecord = record;
+    if (record.filterRules == null &&
+        pocketLabelId != null &&
+        labelAccessToken != null) {
+      try {
+        final gmail = GmailFilterSync(
+          accessToken: labelAccessToken,
+          config: config,
+          pocketLabelId: pocketLabelId,
+        );
+        final recovered =
+            await gmail.listExistingFilters(pocketLabelId: pocketLabelId);
+        if (recovered.isNotEmpty) {
+          final restored = FilterRuleSet(
+            enabled: true,
+            logic: Logic.or,
+            rules: recovered,
+          );
+          final restoredJson = jsonEncode(restored.toJson());
+          finalRecord = record.copyWithFilterRules(
+            filterRules: restoredJson,
+          );
+          log.info('recovered ${recovered.length} filter rules from '
+              'Gmail for $sub (sign-in, Postgres was empty)');
+        }
+      } catch (e) {
+        log.warning('gmail filter recovery failed for $sub '
+            '(continuing with empty rules): $e');
+      }
     }
 
     try {
-      await tokens.put(sub, record);
+      await tokens.put(sub, finalRecord);
     } catch (e) {
       log.severe('failed to persist account for $sub: $e');
       return Response(500, body: 'failed to persist account');
@@ -231,20 +287,20 @@ Handler oauthExchange(
   };
 }
 
-/// `POST /oauth/signout` — soft-delete. Marks the row revoked,
-/// clears the refresh_token + fcm_tokens (so we can't call Gmail or
-/// push to the device that just left), and **preserves every
-/// preference** (backupPrefs / budgetPrefs / filterRules / timezone).
-/// The next /oauth/exchange detects revoked=true and resurrects, so
-/// sign-in feels like "I'm back" not "fresh account with defaults".
+/// `POST /oauth/signout` — soft pause. Disables the per-user systemd
+/// backup timer so it doesn't keep firing into the void for a signed-
+/// out user, then returns. The Postgres row, server-side filter_rules
+/// collection, R2 backup snapshot, and Gmail-side filters all stay —
+/// they ride across the sign-out / sign-in round-trip so the user
+/// lands on the same prefs they had before they disconnected.
 ///
-/// Hard-delete is reserved for paths that signal a real end-of-life:
-///   - FCM UNREGISTERED (the only reactive hook for app uninstall)
-///   - POST /account/delete (explicit user request)
+/// Hard delete is reserved for `/account/delete` and the FCM-
+/// UNREGISTERED uninstall signal, both of which call
+/// `deleteAccountCompletely` directly.
 Handler oauthSignout(
-  ServerConfig config,
-  TokenStore tokens,
-) {
+  ServerConfig config, {
+  BackupScheduler? backupScheduler,
+}) {
   final log = Logger('oauth');
   return (Request request) async {
     Map<String, dynamic> body;
@@ -262,32 +318,32 @@ Handler oauthSignout(
           as Map<String, dynamic>;
       final sub = claims['sub'] as String?;
       if (sub != null) {
-        final existing = await tokens.get(sub);
-        if (existing != null && !existing.revoked) {
-          // The prefs-preserve is the entire point of this redesign:
-          // before, sign-out wiped everything, so a re-sign-in landed
-          // on defaults. Now prefs ride across the sign-out / sign-in
-          // round trip and the user picks up exactly where they left off.
-          // Cleared fields: refresh_token (can't call Gmail without a
-          // fresh OAuth grant), fcm_tokens (don't push to a device
-          // that just left), revoked (gate Pub/Sub pushes / /filters/sync
-          // / watch reconciliation — see pubsub_handler.dart line 120).
-          await tokens.put(sub, existing.copyWith(
-            refreshToken: '',
-            fcmTokens: const {},
-            revoked: true,
-          ));
-          log.info('soft-deleted $sub on oauth/signout '
-              '(prefs preserved: '
-              'backupPrefs.enabled=${existing.backupPrefs.enabled}, '
-              'budgetPrefs.autoMonthlyBudget='
-              '${existing.budgetPrefs.autoMonthlyBudget}, '
-              'filterRules=${existing.filterRules != null}, '
-              'timezone=${existing.timezone})');
+        // Sign-out is a pause, not a delete. The Postgres row (with
+        // backupPrefs / budgetPrefs / timezone / filterRules /
+        // lastSyncAt), the server-side filter_rules collection, and
+        // the R2 backup snapshot all stay — the user's prefs are a
+        // property of their Google account, not the install. The
+        // next /oauth/exchange merges them back into the new record
+        // (see oauthExchange).
+        //
+        // What we DO touch: the per-user systemd timer. With no FCM
+        // token registered for this device (the matching
+        // /devices/signout fires from GmailAuth.signOut), the timer
+        // would keep firing into the void. Teardown is idempotent
+        // and cheap; accountHydrator re-syncs it on the next sign-in
+        // based on the persisted backupPrefs.
+        if (backupScheduler != null) {
+          try {
+            await backupScheduler.disableForDeletedSub(sub);
+            log.info('disabled backup timer for $sub on oauth/signout');
+          } catch (e) {
+            log.warning('signout timer-disable failed for $sub '
+                '(continuing): $e');
+          }
         }
       }
     } catch (e) {
-      log.warning('signout soft-delete failed (continuing): $e');
+      log.warning('signout cleanup failed (continuing): $e');
     }
     log.info('signed out');
     return Response.ok('ok');

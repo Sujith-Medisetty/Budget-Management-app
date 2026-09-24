@@ -115,21 +115,50 @@ class _AiModelFormState extends ConsumerState<_AiModelForm> {
     _lastKeyVisible = '';
   }
 
-  /// Loads an existing key (if any) for the active provider into the
-  /// staged buffer and shows the placeholder dots so the field reads
-  /// "key is set" without revealing anything. Called after the first
-  /// frame AND when the user switches providers — both must recheck
-  /// storage for the now-active provider.
+  /// Loads the key state for the active provider and shows the
+  /// placeholder dots so the field reads "key is set" without
+  /// revealing anything. Three cases:
+  ///   - stored key exists: dots show, [_typedKey] holds the actual
+  ///     chars (so Save can replace what's in secure storage).
+  ///   - no stored key BUT the bundled baked key is in play (i.e.
+  ///     this provider falls back to [kBakedMinimaxApiKey]):
+  ///     dots show, [_typedKey] stays empty. This is what stops the
+  ///     baked key from leaking into the visible buffer — typing
+  ///     a new key starts an override; clearing leaves the baked
+  ///     one in place.
+  ///   - nothing anywhere: field stays empty.
   Future<void> _prefillKeyDots() async {
     if (_keyController.text.isNotEmpty) return;
     final store = await ref.read(aiKeyStoreProvider.future);
-    final existing = await store.readKey(_provider);
-    if (!mounted || existing == null || existing.isEmpty) return;
+    final stored = await store.readKey(_provider);
+    if (!mounted) return;
+    // Pre-compute the bundled fallback BEFORE the setState callback
+    // because setState's closure isn't async and can't `await`.
+    final hasEffective = stored != null && stored.isNotEmpty
+        ? true
+        : (await store.effectiveKey(_provider)).isNotEmpty;
+    if (!mounted) return;
     setState(() {
-      _typedKey = existing;
-      _keyController.text = _keyPlaceholder;
-      _lastKeyVisible = _keyPlaceholder;
-      _keyEdited = false;
+      if (stored != null && stored.isNotEmpty) {
+        _typedKey = stored;
+        _keyController.text = _keyPlaceholder;
+        _lastKeyVisible = _keyPlaceholder;
+        _keyEdited = false;
+      } else if (hasEffective) {
+        // Bundled (baked) key is the source — show dots but keep
+        // _typedKey empty so the actual baked string never lands in
+        // the buffer (where a Save could leak it into secure
+        // storage).
+        _typedKey = '';
+        _keyController.text = _keyPlaceholder;
+        _lastKeyVisible = _keyPlaceholder;
+        _keyEdited = false;
+      } else {
+        _typedKey = '';
+        _keyController.text = '';
+        _lastKeyVisible = '';
+        _keyEdited = false;
+      }
     });
   }
 
@@ -282,6 +311,64 @@ class _AiModelFormState extends ConsumerState<_AiModelForm> {
     });
   }
 
+  /// True when the staged form matches the bundled defaults the APK
+  /// shipped with: MiniMax provider, MiniMax-M2.5-highspeed model,
+  /// no baseUrl, no stored key (so the baked fallback is the source
+  /// of truth for the key). The "Use bundled key" button is shown
+  /// when this is false; tapping it snaps the form back into shape.
+  bool get _divergedFromBundled {
+    final defaultModel = _provider == CloudProvider.minimax
+        ? CloudProvider.minimax.defaultModel
+        : null;
+    return _provider != CloudProvider.minimax ||
+        (defaultModel != null && _model.text.trim() != defaultModel) ||
+        _baseUrl.text.trim().isNotEmpty ||
+        _typedKey.isNotEmpty || // staged typed key (override in progress)
+        _keyEdited; // user has interacted with the key field since prefill
+  }
+
+  /// Resets the staged form to the bundled defaults and persists them
+  /// immediately (the user is explicitly asking for it, no Save
+  /// gate). Drops the user's stored key override so the baked
+  /// fallback becomes the source again — useful if the user typed a
+  /// typo or the typed key's quota exhausted and they want to
+  /// recover with the shared bundled key.
+  Future<void> _useBundledKey() async {
+    if (_saving) return;
+    setState(() => _saving = true);
+    try {
+      final store = await ref.read(aiKeyStoreProvider.future);
+      await store.writeProvider(CloudProvider.minimax);
+      await store.writeModel(CloudProvider.minimax.defaultModel);
+      await store.writeBaseUrl(null);
+      // Drop the stored key explicitly — writeKey('') calls _secure.delete
+      // under the hood, so the baked fallback kicks in next read.
+      await store.writeKey(CloudProvider.minimax, '');
+      if (!mounted) return;
+      // Re-sync BOTH the local form state AND the visible picker
+      // selections. The Provider/Model pickers read `_provider` and
+      // `_model.text` directly — leaving them stale after a storage
+      // write would make "Restored bundled key" lie about what the
+      // screen is now showing.
+      setState(() {
+        _provider = CloudProvider.minimax;
+        _model.text = CloudProvider.minimax.defaultModel;
+        _model.selection = TextSelection.collapsed(
+          offset: _model.text.length,
+        );
+        _baseUrl.clear();
+        _typedKey = '';
+        _keyEdited = false;
+      });
+      await _prefillKeyDots();
+      ref.invalidate(aiConfigProvider);
+      if (!mounted) return;
+      showPocketSnackBar(context, 'Restored bundled key');
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
+  }
+
   Future<void> _testConnection() async {
     try {
       await _runTest().timeout(const Duration(seconds: 15));
@@ -309,12 +396,13 @@ class _AiModelFormState extends ConsumerState<_AiModelForm> {
     final store = await ref.read(aiKeyStoreProvider.future);
     // Use the user's staged input only when they actually typed or
     // pasted something. The pre-filled dots / empty buffer are
-    // not a real key, so falling back to secure storage on Test
-    // keeps the connection check working with the previously saved
-    // key even when the user hasn't touched the field.
+    // not a real key, so falling back to the effective key (secure
+    // storage OR build-time baked) on Test keeps the connection
+    // check working — even on a fresh install where the recipient
+    // only has the baked key and nothing in secure storage.
     final apiKey = _keyEdited && _typedKey.isNotEmpty
         ? _typedKey
-        : (await store.readKey(_provider)) ?? '';
+        : await store.effectiveKey(_provider);
     if (apiKey.isEmpty) {
       setState(() => _test = const _TestFailed('No API key yet — paste one above.'));
       return;
@@ -496,6 +584,21 @@ class _AiModelFormState extends ConsumerState<_AiModelForm> {
               ),
               const SizedBox(height: AppSpacing.sm),
               _TestStatusTile(state: _test),
+              // Only visible when the staged form has diverged from
+              // the shipped-bundled defaults (MiniMax + M2.5 +
+              // baked key). Lets the user snap back after they've
+              // experimented with another provider / typed key.
+              if (_divergedFromBundled) ...[
+                const SizedBox(height: AppSpacing.md),
+                OutlinedButton.icon(
+                  onPressed: _saving ? null : _useBundledKey,
+                  icon: const Icon(
+                    Icons.restart_alt_rounded,
+                    size: 18,
+                  ),
+                  label: const Text('Use bundled key'),
+                ),
+              ],
               const SizedBox(height: AppSpacing.lg),
               _HelpLink(provider: _provider),
             ],

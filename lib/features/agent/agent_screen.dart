@@ -1,8 +1,5 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:speech_to_text/speech_recognition_error.dart';
-import 'package:speech_to_text/speech_recognition_result.dart';
-import 'package:speech_to_text/speech_to_text.dart';
 
 import '../../core/theme/app_theme.dart';
 import '../../core/widgets/theme_toggle_button.dart';
@@ -56,6 +53,12 @@ class _AgentScreenState extends ConsumerState<AgentScreen> {
   Future<void> _send(String text) async {
     final trimmed = text.trim();
     if (trimmed.isEmpty || _busy) return;
+    // Clear the input box SYNCHRONOUSLY, before any await. The
+    // previous order (clear after `await ref.read(...)`) could in
+    // some races leave the text visible for a frame after the user
+    // bubble had already been appended to the chat — exactly the
+    // "I sent it but it's still in the box" complaint.
+    _controller.clear();
     final notifier = ref.read(agentConversationProvider.notifier);
     final service = await ref.read(agentServiceProvider.future);
 
@@ -71,7 +74,6 @@ class _AgentScreenState extends ConsumerState<AgentScreen> {
         response: AgentAnswer(body: '...'),
       ),
     );
-    _controller.clear();
     setState(() => _busy = true);
 
     try {
@@ -459,10 +461,6 @@ class _InputBarState extends ConsumerState<_InputBar> {
                   ),
                 ),
               ),
-              _MicButton(
-                controller: widget.controller,
-                busy: widget.busy,
-              ),
               Padding(
                 padding: const EdgeInsets.fromLTRB(2, 6, 6, 6),
                 child: _SendButton(
@@ -526,198 +524,6 @@ class _SendButton extends StatelessWidget {
   }
 }
 
-/// Voice capture for the agent input. Tapping the mic starts a STT
-/// session (Android's on-device SpeechRecognizer or iOS SFSpeech — no
-/// audio leaves the device). The session ends naturally when the
-/// engine finalizes — we don't restart or fight the library. Partial
-/// transcripts stream into the field; tap the mic again to stop.
-/// Hides itself if the device has no recognizer.
-class _MicButton extends StatefulWidget {
-  const _MicButton({required this.controller, required this.busy});
-  final TextEditingController controller;
-  final bool busy;
-
-  @override
-  State<_MicButton> createState() => _MicButtonState();
-}
-
-class _MicButtonState extends State<_MicButton>
-    with SingleTickerProviderStateMixin {
-  late final SpeechToText _stt = SpeechToText();
-  late final AnimationController _pulse;
-  bool _initialized = false;
-  bool _listening = false;
-  // Hide the button if the device has no recognizer at all. Probed
-  // on the first tap and never re-shown.
-  bool _supported = true;
-
-  /// Whatever the user had typed when the mic was tapped. We treat
-  /// it as immutable and concatenate partial transcripts on top of
-  /// it, so dictated text layers on instead of clobbering in-progress
-  /// typing. Set once at session start.
-  String _baseline = '';
-
-  @override
-  void initState() {
-    super.initState();
-    _pulse = AnimationController(
-      vsync: this,
-      duration: const Duration(milliseconds: 900),
-    );
-  }
-
-  @override
-  void dispose() {
-    if (_listening) {
-      _stt.stop();
-    }
-    _pulse.dispose();
-    super.dispose();
-  }
-
-  Future<void> _toggle() async {
-    if (widget.busy) return;
-    if (_listening) {
-      // User taps mic while a session is active — explicit stop.
-      await _stt.stop();
-      // _handleStatus will pick up the done event and flip UI back.
-      return;
-    }
-    // First-ever tap: lazy-init. Returns false if there's no
-    // recognizer engine installed.
-    if (!_initialized) {
-      final ok = await _stt.initialize(
-        onError: _handleError,
-        onStatus: _handleStatus,
-      );
-      if (!mounted) return;
-      if (!ok) {
-        setState(() => _supported = false);
-        _showError('Voice input is unavailable on this device.');
-        return;
-      }
-      _initialized = true;
-    }
-    final granted = await _stt.hasPermission;
-    if (!mounted) return;
-    if (!granted) {
-      _showError(
-        'Microphone permission denied. Enable it in Settings → Apps → Pocket → Permissions.',
-      );
-      return;
-    }
-    _baseline = widget.controller.text;
-    setState(() => _listening = true);
-    _pulse.repeat(reverse: true);
-    await _stt.listen(
-      onResult: _onResult,
-      listenOptions: SpeechListenOptions(
-        localeId: 'en_US',
-        partialResults: true,
-        listenMode: ListenMode.dictation,
-      ),
-    );
-  }
-
-  void _onResult(SpeechRecognitionResult r) {
-    final transcript = r.recognizedWords.trim();
-    if (transcript.isEmpty) return;
-    final prefix = _baseline.trim();
-    final spacer = prefix.isEmpty || prefix.endsWith(' ') ? '' : ' ';
-    final composed = '$prefix$spacer$transcript';
-    widget.controller.value = TextEditingValue(
-      text: composed,
-      selection: TextSelection.collapsed(offset: composed.length),
-    );
-  }
-
-  void _handleStatus(String status) {
-    if (!mounted) return;
-    if (status == SpeechToText.doneStatus ||
-        status == SpeechToText.notListeningStatus) {
-      setState(() => _listening = false);
-      _pulse.stop();
-      _pulse.value = 0;
-    }
-  }
-
-  void _handleError(SpeechRecognitionError e) {
-    if (!mounted) return;
-    setState(() => _listening = false);
-    _pulse.stop();
-    _pulse.value = 0;
-    // "error_no_match" fires when the engine didn't pick up speech
-    // before its internal timeout — natural end of session, not
-    // worth pestering the user with a snackbar.
-    if (e.errorMsg == 'error_no_match') return;
-    _showError('Voice input error: ${e.errorMsg}');
-  }
-
-  void _showError(String msg) {
-    if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text(msg), duration: const Duration(seconds: 3)),
-    );
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    if (!_supported) return const SizedBox.shrink();
-    final theme = Theme.of(context);
-    final primary = theme.colorScheme.primary;
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(2, 6, 4, 6),
-      child: Semantics(
-        label: 'Voice input',
-        button: true,
-        child: GestureDetector(
-          behavior: HitTestBehavior.opaque,
-          onTap: _toggle,
-          child: SizedBox(
-            width: 36,
-            height: 36,
-            child: Stack(
-              alignment: Alignment.center,
-              clipBehavior: Clip.none,
-              children: [
-                AnimatedBuilder(
-                  animation: _pulse,
-                  builder: (_, _) {
-                    if (!_listening) return const SizedBox.shrink();
-                    final t = _pulse.value;
-                    return Container(
-                      width: 28 + 8 * t,
-                      height: 28 + 8 * t,
-                      decoration: BoxDecoration(
-                        shape: BoxShape.circle,
-                        color: primary.withValues(alpha: 0.20 + 0.18 * t),
-                      ),
-                    );
-                  },
-                ),
-                Container(
-                  width: 36,
-                  height: 36,
-                  decoration: BoxDecoration(
-                    shape: BoxShape.circle,
-                    color: primary.withValues(
-                      alpha: _listening ? 0.20 : 0.10,
-                    ),
-                  ),
-                  child: Icon(
-                    Icons.mic_rounded,
-                    size: 18,
-                    color: primary,
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-}
 
 class _IdleEmptyState extends StatelessWidget {
   const _IdleEmptyState();

@@ -88,6 +88,10 @@ class AccountService {
     // wired to signOut won't see half-empty state.
     try {
       await _auth.signOut();
+      // Explicit /account/delete is end-of-life, not a pause — drop
+      // the per-user rules backup so the next sign-in starts from a
+      // blank slate instead of rehydrating the dead account's rules.
+      await _auth.wipeFilterRulesBackup();
     } catch (e) {
       if (kDebugMode) debugPrint('[account] signOut failed: $e');
     }
